@@ -4,8 +4,8 @@ import {
   DeleteDateColumn,
   Entity,
   JoinColumn,
+  ManyToOne,
   OneToMany,
-  OneToOne,
   PrimaryGeneratedColumn,
 } from 'typeorm';
 import { OfficerStationAssignment } from './officerStationAssignment.entity';
@@ -32,7 +32,7 @@ export class Officer {
   )
   stations!: OfficerStationAssignment[];
 
-  @OneToOne(() => Designation)
+  @ManyToOne(() => Designation)
   @JoinColumn()
   designation!: Designation;
 
