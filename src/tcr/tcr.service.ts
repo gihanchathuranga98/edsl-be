@@ -28,15 +28,17 @@ export class TcrService {
 
   async createTcr(payload: CreateTcrDto, userId: string) {
     return this.tcrRepo.manager.transaction(async (manager) => {
-      await this.validatePayload(manager, payload, userId);
-      const duplicate = await manager
-        .getRepository(Tcr)
-        .findOne({ where: { tcrNo: payload.trcNumber.trim() } });
-      if (duplicate) throw new BadRequestException('TCR number already exists');
+      const station = await this.validatePayload(manager, payload, userId);
+      const tcrNo = await this.resolveTcrNumber(
+        manager,
+        station,
+        payload.trcNumber,
+      );
 
       const tcr = this.populateTcr(
         new Tcr(),
         payload,
+        tcrNo,
         await this.getFunds(manager),
         userId,
       );
@@ -135,15 +137,15 @@ export class TcrService {
         .getRepository(Tcr)
         .findOne({ where: { id: tcrId } });
       if (!tcr) throw new NotFoundException('TCR not found');
-      await this.validatePayload(manager, payload);
+      const station = await this.validatePayload(manager, payload);
+      const tcrNo = await this.resolveTcrNumber(
+        manager,
+        station,
+        payload.trcNumber,
+        tcr,
+      );
 
-      const duplicate = await manager
-        .getRepository(Tcr)
-        .findOne({ where: { tcrNo: payload.trcNumber.trim() } });
-      if (duplicate && duplicate.id !== tcrId)
-        throw new BadRequestException('TCR number already exists');
-
-      this.populateTcr(tcr, payload, await this.getFunds(manager));
+      this.populateTcr(tcr, payload, tcrNo, await this.getFunds(manager));
       if (tcr.status === TcrStatus.REJECTED) {
         tcr.status = TcrStatus.PENDING;
         tcr.approvedBy = null;
@@ -218,14 +220,10 @@ export class TcrService {
     }
     if (Number.isNaN(new Date(payload.date).getTime()))
       throw new BadRequestException('A valid incident date is required');
-    if (
-      !payload.stationId ||
-      !(await manager
-        .getRepository(Station)
-        .exist({ where: { id: payload.stationId } }))
-    ) {
-      throw new BadRequestException('Station does not exist');
-    }
+    const station = payload.stationId
+      ? await manager.getRepository(Station).findOneBy({ id: payload.stationId })
+      : null;
+    if (!station) throw new BadRequestException('Station does not exist');
     if (
       userId &&
       !(await manager.getRepository(User).exist({ where: { id: userId } }))
@@ -247,6 +245,44 @@ export class TcrService {
       if (new Set(officerIds).size !== officerIds.length)
         throw new BadRequestException(`Duplicate ${role} officer`);
     }
+    return station;
+  }
+
+  private async resolveTcrNumber(
+    manager: EntityManager,
+    station: Station,
+    input: string,
+    existingTcr?: Tcr,
+  ) {
+    let number = input.trim();
+    if (existingTcr && existingTcr.stationId !== station.id) {
+      const previousStation = await manager.getRepository(Station).findOne({
+        where: { id: existingTcr.stationId },
+        withDeleted: true,
+      });
+      const previousPrefix = previousStation && `${previousStation.code}/`;
+      if (
+        previousPrefix &&
+        existingTcr.tcrNo.startsWith(previousPrefix) &&
+        number.startsWith(previousPrefix)
+      ) {
+        number = number.slice(previousPrefix.length).trim();
+      }
+    }
+
+    const prefix = `${station.code}/`;
+    if (number.startsWith(prefix)) number = number.slice(prefix.length).trim();
+    if (!number) throw new BadRequestException('TCR number is required');
+
+    const tcrNo = `${prefix}${number}`;
+    const duplicates = await manager.getRepository(Tcr).findBy([
+      { tcrNo },
+      { stationId: station.id, tcrNo: number },
+    ]);
+    if (duplicates.some((duplicate) => duplicate.id !== existingTcr?.id)) {
+      throw new BadRequestException('TCR number already exists');
+    }
+    return tcrNo;
   }
 
   private async getValidatedOfficers(
@@ -306,11 +342,12 @@ export class TcrService {
   private populateTcr(
     tcr: Tcr,
     payload: CreateTcrDto,
+    tcrNo: string,
     funds: Record<string, number>,
     userId?: string,
   ) {
     const amount = Number(payload.totalCaseAmount);
-    tcr.tcrNo = payload.trcNumber.trim();
+    tcr.tcrNo = tcrNo;
     tcr.stationId = payload.stationId;
     tcr.totalCaseAmount = amount;
     if (userId) tcr.createdBy = userId;
